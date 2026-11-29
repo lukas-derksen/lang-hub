@@ -39,7 +39,7 @@ async function fresh(seed = {}, { quota = Infinity } = {}) {
 }
 
 const stored = () => JSON.parse(localStorage.getItem(KEY));
-const at = (y, mo, d, h = 12, mi = 0) => new Date(y, mo - 1, d, h, mi).getTime();
+const at = (y, mo, d, h = 12, mi = 0, s = 0) => new Date(y, mo - 1, d, h, mi, s).getTime();
 // 30 min goal on every day (reading days just move the speaking slot).
 const met = { speak: 900, listen: 600, review: 300 };
 
@@ -256,6 +256,58 @@ describe('streaks and timer', () => {
     store.stopTimer();
     assert.equal(store.get().days['2026-05-01'].listen, 3 * 3600);
     assert.equal(store.get().timer, null);
+  });
+
+  test('a timer left running by a closed app does not count for later days', async (t) => {
+    // Started on Friday 17:12 and never stopped (saved before heartbeats existed):
+    // on Sunday morning it once showed as 2471 minutes done today.
+    t.mock.timers.enable({ apis: ['Date'], now: at(2026, 11, 29, 10, 23) });
+    const store = await fresh({ [KEY]: JSON.stringify({ timer: { skill: 'listen', startedAt: at(2026, 11, 27, 17, 12) } }) });
+    assert.equal(store.get().timer, null, 'cleared at startup');
+    assert.equal(store.totalSeconds(store.daySeconds()), 0);
+    assert.equal(store.get().days['2026-11-27']?.listen ?? 0, 0, 'no unknown time credited to Friday');
+    assert.equal(store.streak(), 0);
+  });
+
+  test('a timer left by a closed app counts up to its last heartbeat', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: at(2026, 11, 29, 10, 0) });
+    const timer = { skill: 'review', startedAt: at(2026, 11, 28, 20, 0), lastSeen: at(2026, 11, 28, 20, 12) };
+    const store = await fresh({ [KEY]: JSON.stringify({ timer }) });
+    assert.equal(store.get().timer, null);
+    assert.equal(store.get().days['2026-11-28'].review, 12 * 60);
+    assert.equal(store.get().days['2026-11-29'], undefined);
+  });
+
+  test('a timer another open tab keeps alive survives startup', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: at(2026, 11, 29, 10, 0) });
+    const timer = { skill: 'speak', startedAt: at(2026, 11, 29, 9, 50), lastSeen: at(2026, 11, 29, 9, 59, 40) };
+    const store = await fresh({ [KEY]: JSON.stringify({ timer }) });
+    assert.equal(store.get().timer.skill, 'speak');
+    assert.equal(store.daySeconds().speak, 10 * 60);
+  });
+
+  test('a running timer from yesterday never counts towards today', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: at(2026, 6, 1, 23, 0) });
+    const store = await fresh();
+    store.startTimer('listen');
+    t.mock.timers.setTime(at(2026, 6, 3, 9, 0));
+    assert.equal(store.totalSeconds(store.daySeconds()), 0, 'today');
+    assert.equal(store.daySeconds('2026-06-01').listen, 3 * 3600, 'its own day, capped like stopTimer');
+    assert.equal(store.streak(), 0);
+  });
+
+  test('settleTimer: the open app keeps a same-day timer after the phone slept, ends one from yesterday', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: at(2026, 6, 1, 20, 0) });
+    const store = await fresh();
+    store.startTimer('listen');
+    t.mock.timers.setTime(at(2026, 6, 1, 20, 40));
+    assert.equal(store.settleTimer({ alive: true }), false);
+    assert.equal(store.daySeconds().listen, 40 * 60);
+    store.touchTimer();
+    t.mock.timers.setTime(at(2026, 6, 2, 7, 0));
+    assert.equal(store.settleTimer({ alive: true }), true);
+    assert.equal(store.get().days['2026-06-01'].listen, 40 * 60, 'up to the last heartbeat');
+    assert.equal(store.totalSeconds(store.daySeconds()), 0);
   });
 
   test('a routine with no goal does not hang the streak', async (t) => {

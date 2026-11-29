@@ -518,9 +518,13 @@ function markCelebrated() {
 }
 markCelebrated();
 
+let lastBeat = 0;
 setInterval(() => {
   const s = store.get();
   if (!s.timer) return;
+  // A new day: yesterday's timer ends (it never counts towards today).
+  if (store.settleTimer({ alive: true })) { render(); return; }
+  if (Date.now() - lastBeat >= store.HEARTBEAT) { lastBeat = Date.now(); store.touchTimer(); }
   const d = store.daySeconds();
   const sk = s.timer.skill;
   document.querySelectorAll(`[data-live="${sk}"]`).forEach((el) => { el.textContent = mmss(d[sk]); });
@@ -538,7 +542,14 @@ setInterval(() => {
 }, 1000);
 
 // Re-render when returning to the app (e.g. the next day, or after the phone slept).
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { markCelebrated(); render(); } });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { store.touchTimer(); return; }
+  store.settleTimer({ alive: true });
+  markCelebrated(); render();
+});
+// Closing the app: record when the timer was last running, so the next start
+// credits it up to here and no further.
+addEventListener('pagehide', () => store.touchTimer());
 
 // Downloaded server items live in IndexedDB: wait briefly so the first screen includes them
 // (if they take longer, the screens reload when they arrive).
