@@ -355,11 +355,13 @@ function hangUp() {
 
 function endCall(c, seconds, error = '') {
   if (call !== c) return;
-  const secs = c.started ? Math.round((Date.now() - c.started) / 1000) : 0;
+  // Never more than the call's own limit: if the phone froze the page mid-call,
+  // the end is only noticed when it wakes up, maybe hours later.
+  const secs = c.started ? Math.min(Math.round((Date.now() - c.started) / 1000), c.maxMinutes * 60 + 60) : 0;
   // Refused or cut off before anything happened: show why, and don't count it as a call.
   if (!c.started || (error && secs < 10 && !c.messages.length)) { dropCall(c, error || 'The call could not connect.'); return; }
   call = null;
-  if (secs > 0) store.addSeconds(store.dayKey(), c.skill, secs);
+  if (secs > 0) store.addSeconds(store.dayKey(new Date(c.started)), c.skill, secs); // the day it started, like the timer
   server.syncSoon(); // the server learns about this call now, not in ten minutes
   store.logCall({ mode: c.mode, title: c.title, ref: c.ref, seconds: secs, mistakes: c.mistakes.length });
   if (c.item) {

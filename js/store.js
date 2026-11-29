@@ -25,7 +25,7 @@ const DEFAULTS = {
     readDays: [1, 4], // JS weekday numbers: 0 = Sunday ... 6 = Saturday (Mon, Thu)
   },
   days: {},     // 'YYYY-MM-DD' -> { speak, listen, read, review } in seconds
-  timer: null,  // { skill, startedAt (ms epoch) } while a timer runs
+  timer: null,  // { skill, startedAt, lastSeen (ms epoch) } while a timer runs
   mistakes: [], // { id, at, said, correct, explanation, category, source }
   calls: [],    // { at, mode, title, seconds, mistakes }
   listening: {}, // clipId -> { best, dict, tries, last }
@@ -242,11 +242,13 @@ export function targetMinutes(key = dayKey()) {
   return Object.values(planFor(key)).reduce((a, b) => a + b, 0);
 }
 
-/** Seconds logged for a day, including the running timer if it's today. */
+/** Seconds logged for a day, including the running timer on the day it started. */
 export function daySeconds(key = dayKey()) {
   const d = { ...ZERO(), ...(state.days[key] || {}) };
   const t = state.timer;
-  if (t && key === dayKey()) d[t.skill] += Math.max(0, Math.floor((Date.now() - t.startedAt) / 1000));
+  // Same rules as stopTimer: a running timer belongs to the day it started and
+  // never counts for more than one session's cap.
+  if (t && key === dayKey(new Date(t.startedAt))) d[t.skill] += timerSeconds(t, Date.now());
   return d;
 }
 
@@ -284,24 +286,63 @@ export function bestStreak() {
 }
 
 // ---- timer ----
+// Guard against a timer forgotten for hours: cap a single session at 3h.
+const TIMER_CAP = 3 * 3600;
+// The app records `lastSeen` on a running timer every HEARTBEAT ms while it runs.
+// A timer that hasn't been seen for STALE ms was left behind by a closed or
+// frozen app: nothing was counting it after its last heartbeat.
+export const HEARTBEAT = 30e3;
+const STALE = 2 * 60e3;
+
+const timerSeconds = (t, end) => Math.min(TIMER_CAP, Math.max(0, Math.floor((end - t.startedAt) / 1000)));
+
 export function startTimer(skill) {
   if (state.timer?.skill === skill) return;
   stopTimer(false);
-  state.timer = { skill, startedAt: Date.now() };
+  const now = Date.now();
+  state.timer = { skill, startedAt: now, lastSeen: now };
   save();
 }
 
-export function stopTimer(persist = true) {
+/** Stop the timer and credit it to the day it started, until `end` (default: now). */
+export function stopTimer(persist = true, end = Date.now()) {
   const t = state.timer;
   if (!t) return;
   // A timer left running past midnight is credited to the day it started.
-  const key = dayKey(new Date(t.startedAt));
-  const secs = Math.max(0, Math.floor((Date.now() - t.startedAt) / 1000));
-  // Guard against a timer forgotten for hours: cap a single session at 3h.
-  addSeconds(key, t.skill, Math.min(secs, 3 * 3600), false);
+  addSeconds(dayKey(new Date(t.startedAt)), t.skill, timerSeconds(t, end), false);
   state.timer = null;
   if (persist) save();
 }
+
+/** The app is alive and the timer still runs: remember that (see HEARTBEAT). */
+export function touchTimer() {
+  if (!state.timer) return;
+  state.timer.lastSeen = Date.now();
+  save();
+}
+
+/**
+ * End a timer that can't still be running: one left behind by a closed app
+ * (credited up to its last heartbeat, so time nobody was there for isn't
+ * counted), or one from an earlier day. With `alive`, this page has been
+ * running the timer itself, so a same-day timer keeps going even after the
+ * phone slept (you may have been listening to something with the screen off).
+ * Returns true when it stopped one.
+ */
+export function settleTimer({ alive = false } = {}) {
+  const t = state.timer;
+  if (!t) return false;
+  const now = Date.now();
+  // Timers saved before heartbeats existed have no lastSeen: count nothing for them.
+  const seen = Number.isFinite(t.lastSeen) ? t.lastSeen : t.startedAt;
+  const stale = now - seen > STALE;
+  if ((alive || !stale) && dayKey(new Date(t.startedAt)) === dayKey(new Date(now))) return false;
+  stopTimer(true, stale ? seen : now);
+  return true;
+}
+// A timer still in storage at startup was left running when the app last closed
+// (unless another open tab is still keeping it alive).
+settleTimer();
 
 export function addSeconds(key, skill, secs, persist = true) {
   const d = state.days[key] || (state.days[key] = ZERO());
